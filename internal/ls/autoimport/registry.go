@@ -3,7 +3,9 @@ package autoimport
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -666,6 +668,7 @@ func (b *registryBuilder) updateIndexes(ctx context.Context, change RegistryChan
 		return true
 	})
 
+	processedRealpaths := &collections.SyncSet[string]{}
 	tspath.ForEachAncestorDirectoryPath(change.RequestedFile, func(dirPath tspath.Path) (any, bool) {
 		if nodeModulesBucket, ok := b.nodeModules.Get(dirPath); ok {
 			dirName := core.FirstResult(b.directories.Get(dirPath)).Value().name
@@ -682,7 +685,7 @@ func (b *registryBuilder) updateIndexes(ctx context.Context, change RegistryChan
 				task := &task{entry: nodeModulesBucket, dependencyNames: dependencies}
 				tasks = append(tasks, task)
 				wg.Go(func() {
-					result, err := b.buildNodeModulesBucket(ctx, dependencies, dirName, dirPath, projectReferenceOutputs, logger.Fork("Building node_modules bucket "+dirName))
+					result, err := b.buildNodeModulesBucket(ctx, dependencies, dirName, dirPath, projectReferenceOutputs, processedRealpaths, logger.Fork("Building node_modules bucket "+dirName))
 					task.result = result
 					task.err = err
 				})
@@ -690,7 +693,7 @@ func (b *registryBuilder) updateIndexes(ctx context.Context, change RegistryChan
 				task := &task{entry: nodeModulesBucket, dependencyNames: dependencies}
 				tasks = append(tasks, task)
 				wg.Go(func() {
-					result, err := b.updateNodeModulesBucket(ctx, nodeModulesBucket.Value(), dirtyPackages, dirName, dirPath, projectReferenceOutputs, logger.Fork("Updating node_modules bucket "+dirName))
+					result, err := b.updateNodeModulesBucket(ctx, nodeModulesBucket.Value(), dirtyPackages, dirName, dirPath, projectReferenceOutputs, processedRealpaths, logger.Fork("Updating node_modules bucket "+dirName))
 					task.result = result
 					task.err = err
 				})
@@ -1024,6 +1027,7 @@ func (b *registryBuilder) extractPackages(
 	dirPath tspath.Path,
 	projectReferenceOutputs map[tspath.Path]string,
 	fileExcludePatterns []*regexp2.Regexp,
+	processedRealpaths *collections.SyncSet[string],
 ) *packageExtractionResult {
 	result := &packageExtractionResult{
 		exports:                                  make(map[tspath.Path][]*Export),
@@ -1034,8 +1038,6 @@ func (b *registryBuilder) extractPackages(
 		possibleFailedAmbientModuleLookupTargets: &collections.SyncSet[string]{},
 	}
 
-	var exportsMu sync.Mutex
-	var entrypointsMu sync.Mutex
 	var projectRefMu sync.Mutex
 
 	createAliasResolver := func(packageName string, entrypoints []*module.ResolvedEntrypoint, toSymlink func(string) string, moduleResolver *module.Resolver) *aliasResolver {
@@ -1091,8 +1093,53 @@ func (b *registryBuilder) extractPackages(
 		})
 	}
 
-	var wg sync.WaitGroup
+	type realpathGroup struct {
+		primaryName string
+		aliasNames  []string
+	}
+	groups := make(map[string]*realpathGroup)
 	for packageName := range packageNames.Keys() {
+		pkgDir := tspath.CombinePaths(dirName, "node_modules", packageName)
+		typesPackageName := module.GetTypesPackageName(packageName)
+		if !b.host.FS().DirectoryExists(pkgDir) {
+			pkgDir = tspath.CombinePaths(dirName, "node_modules", typesPackageName)
+		}
+		realDir := b.host.FS().Realpath(pkgDir)
+		if g, ok := groups[realDir]; ok {
+			g.aliasNames = append(g.aliasNames, packageName)
+		} else {
+			groups[realDir] = &realpathGroup{primaryName: packageName}
+		}
+	}
+
+	totalPackages := packageNames.Len()
+	withinBucketDeduped := totalPackages - len(groups)
+	crossBucketDeduped := 0
+	if processedRealpaths != nil {
+		for realDir := range groups {
+			if !processedRealpaths.AddIfAbsent(realDir) {
+				delete(groups, realDir)
+				crossBucketDeduped++
+			}
+		}
+	}
+	fmt.Fprintf(os.Stderr, "[autoimport-debug] extractPackages dir=%s: %d total packages, %d unique realpaths, %d within-bucket deduped, %d cross-bucket deduped, %d to process\n", dirName, totalPackages, totalPackages-withinBucketDeduped, withinBucketDeduped, crossBucketDeduped, len(groups))
+
+	type extractedPackageResult struct {
+		packageFiles     map[tspath.Path]string
+		entrypoints      *module.ResolvedEntrypoints
+		exports          map[tspath.Path][]*Export
+		ambientModules   map[string][]string
+		statsExports     int32
+		statsUsedChecker int32
+	}
+
+	var wg sync.WaitGroup
+	extractedResults := make(map[string]*extractedPackageResult, len(groups))
+	var extractedResultsMu sync.Mutex
+
+	for _, group := range groups {
+		packageName := group.primaryName
 		wg.Go(func() {
 			if ctx.Err() != nil {
 				return
@@ -1109,8 +1156,10 @@ func (b *registryBuilder) extractPackages(
 			resolver := getModuleResolver(b.host, toRealpath)
 			packageEntrypoints := resolver.GetEntrypointsFromPackageJsonInfo(packageJson, packageName)
 			if packageEntrypoints == nil {
+				fmt.Fprintf(os.Stderr, "[autoimport-debug]   pkg %s: no entrypoints (nil)\n", packageName)
 				return
 			}
+			fmt.Fprintf(os.Stderr, "[autoimport-debug]   pkg %s: %d entrypoints, dir=%s\n", packageName, len(packageEntrypoints.Entrypoints), packageJson.PackageDirectory)
 			if len(fileExcludePatterns) > 0 {
 				count := int32(len(packageEntrypoints.Entrypoints))
 				packageEntrypoints.Entrypoints = slices.DeleteFunc(packageEntrypoints.Entrypoints, func(entrypoint *module.ResolvedEntrypoint) bool {
@@ -1127,9 +1176,12 @@ func (b *registryBuilder) extractPackages(
 				return
 			}
 
-			entrypointsMu.Lock()
-			result.entrypoints = append(result.entrypoints, packageEntrypoints)
-			entrypointsMu.Unlock()
+			extracted := &extractedPackageResult{
+				packageFiles:   make(map[tspath.Path]string),
+				entrypoints:    packageEntrypoints,
+				exports:        make(map[tspath.Path][]*Export),
+				ambientModules: make(map[string][]string),
+			}
 
 			aliasResolver := createAliasResolver(packageName, packageEntrypoints.Entrypoints, toSymlink, resolver)
 			ch, _ := checker.NewChecker(aliasResolver)
@@ -1140,34 +1192,62 @@ func (b *registryBuilder) extractPackages(
 				}
 
 				fileExports := extractor.extractFromFile(entrypoint)
-				exportsMu.Lock()
 				for _, name := range entrypoint.AmbientModuleNames {
-					result.ambientModuleNames[name] = append(result.ambientModuleNames[name], entrypoint.FileName())
+					extracted.ambientModules[name] = append(extracted.ambientModules[name], entrypoint.FileName())
 				}
-				if result.packageFiles[packageName] == nil {
-					result.packageFiles[packageName] = make(map[tspath.Path]string)
-				}
-				result.packageFiles[packageName][entrypoint.Path()] = entrypoint.FileName()
+				extracted.packageFiles[entrypoint.Path()] = entrypoint.FileName()
 				if symlink, ok := aliasResolver.symlinks[entrypoint.Path()]; ok {
-					result.packageFiles[packageName][symlink.path] = symlink.fileName
+					extracted.packageFiles[symlink.path] = symlink.fileName
 				}
 
 				if source, ok := result.possibleFailedAmbientModuleLookupSources.Load(entrypoint.Path()); !ok {
-					result.exports[entrypoint.Path()] = fileExports
+					extracted.exports[entrypoint.Path()] = fileExports
 				} else {
 					source.mu.Lock()
 					source.packageName = packageName
 					source.mu.Unlock()
 				}
-				exportsMu.Unlock()
 			}
 			stats := extractor.Stats()
-			result.stats.exports.Add(stats.exports.Load())
-			result.stats.usedChecker.Add(stats.usedChecker.Load())
+			extracted.statsExports = stats.exports.Load()
+			extracted.statsUsedChecker = stats.usedChecker.Load()
+
+			realDir := b.host.FS().Realpath(packageJson.PackageDirectory)
+			extractedResultsMu.Lock()
+			extractedResults[realDir] = extracted
+			extractedResultsMu.Unlock()
 		})
 	}
 
 	wg.Wait()
+
+	for realDir, group := range groups {
+		extracted, ok := extractedResults[realDir]
+		if !ok {
+			continue
+		}
+
+		allNames := append([]string{group.primaryName}, group.aliasNames...)
+		for _, pkgName := range allNames {
+			result.entrypoints = append(result.entrypoints, extracted.entrypoints)
+			for name, fileNames := range extracted.ambientModules {
+				result.ambientModuleNames[name] = append(result.ambientModuleNames[name], fileNames...)
+			}
+			if result.packageFiles[pkgName] == nil {
+				result.packageFiles[pkgName] = make(map[tspath.Path]string)
+			}
+			for path, fileName := range extracted.packageFiles {
+				result.packageFiles[pkgName][path] = fileName
+			}
+			for path, fileExports := range extracted.exports {
+				result.exports[path] = fileExports
+			}
+		}
+
+		result.stats.exports.Add(extracted.statsExports)
+		result.stats.usedChecker.Add(extracted.statsUsedChecker)
+	}
+
 	return result
 }
 
@@ -1177,6 +1257,7 @@ func (b *registryBuilder) buildNodeModulesBucket(
 	dirName string,
 	dirPath tspath.Path,
 	projectReferenceOutputs map[tspath.Path]string,
+	processedRealpaths *collections.SyncSet[string],
 	logger *logging.LogTree,
 ) (*bucketBuildResult, error) {
 	if ctx.Err() != nil {
@@ -1193,7 +1274,7 @@ func (b *registryBuilder) buildNodeModulesBucket(
 	extractorStart := time.Now()
 	packageNames := core.Coalesce(dependencies, directoryPackageNames)
 
-	extraction := b.extractPackages(ctx, packageNames, dirName, dirPath, projectReferenceOutputs, fileExcludePatterns)
+	extraction := b.extractPackages(ctx, packageNames, dirName, dirPath, projectReferenceOutputs, fileExcludePatterns, processedRealpaths)
 
 	indexStart := time.Now()
 
@@ -1264,6 +1345,7 @@ func (b *registryBuilder) updateNodeModulesBucket(
 	dirName string,
 	dirPath tspath.Path,
 	projectReferenceOutputs map[tspath.Path]string,
+	processedRealpaths *collections.SyncSet[string],
 	logger *logging.LogTree,
 ) (*bucketBuildResult, error) {
 	if ctx.Err() != nil {
@@ -1274,7 +1356,7 @@ func (b *registryBuilder) updateNodeModulesBucket(
 	fileExcludePatterns := b.userPreferences.ParsedAutoImportFileExcludePatterns(b.host.FS().UseCaseSensitiveFileNames())
 
 	// Extract only the dirty packages
-	extraction := b.extractPackages(ctx, dirtyPackages, dirName, dirPath, projectReferenceOutputs, fileExcludePatterns)
+	extraction := b.extractPackages(ctx, dirtyPackages, dirName, dirPath, projectReferenceOutputs, fileExcludePatterns, processedRealpaths)
 
 	indexStart := time.Now()
 
